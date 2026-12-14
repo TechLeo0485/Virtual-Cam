@@ -2,7 +2,7 @@
 //! GUI (or the CLI) can start/stop it and change options live.
 
 use crate::background::{blur_background_image, load_background_image, solid_color_background};
-use crate::camera::FrameGrabber;
+use crate::camera::{FrameGrabber, FrameReader};
 use crate::color::{apply_dell_color, DEFAULT_COLOR_PRESET};
 use crate::compositor::Compositor;
 use crate::engine::rvm::default_dsr;
@@ -567,6 +567,137 @@ fn standby(inner: &Arc<Inner>, cfg: &Config, keep: &mut Option<VirtualCam>) -> R
     Ok(false)
 }
 
+/// Where the camera image goes in this session (fixed until the session restarts).
+#[derive(Clone, Copy)]
+struct FrameGeom {
+    crop_px: Option<(usize, usize, usize, usize)>,
+    /// camera image size after the crop
+    width: usize,
+    height: usize,
+    scale_ref: (usize, usize),
+    out_w: usize,
+    out_h: usize,
+}
+
+/// A camera frame made ready for the model, with the live settings read for it.
+struct Prepared {
+    seq: u64,
+    frame: Bgr,
+    dsr: f32,
+    multi: bool,
+    bg_off: bool,
+    zoom: f32,
+    threshold: f32,
+    /// how long preparing took
+    cost: Duration,
+}
+
+/// Crop, mirror, colour, and shrink to the size it is shown at: everything the frame
+/// needs before the model sees it.
+fn prepare(inner: &Inner, raw: Arc<Bgr>, seq: u64, g: &FrameGeom) -> Prepared {
+    let started = Instant::now();
+    *inner.raw.locked() = Some(raw.clone()); // full frame, for the crop tab
+    let (mirror, want_dsr, multi, bg_off, preset, color_values, zoom, threshold) = {
+        let c = inner.cfg.locked();
+        (
+            c.mirror,
+            c.downsample,
+            c.multi_person,
+            c.mode == BgMode::Off,
+            c.color_preset.clone(),
+            c.color_values,
+            c.zoom,
+            c.threshold,
+        )
+    };
+    // the rest of the camera frame is dropped
+    let mut frame: Bgr = match (g.crop_px, mirror) {
+        (Some((x0, y0, x1, y1)), false) => imgproc::crop(&raw, x0, y0, x1, y1),
+        (Some((x0, y0, x1, y1)), true) => imgproc::flip_horizontal(&imgproc::crop(&raw, x0, y0, x1, y1)),
+        // mirror straight from the camera frame (one full-frame copy less)
+        (None, true) => imgproc::flip_horizontal(&raw),
+        (None, false) => (*raw).clone(),
+    };
+    // Dell-style colour management: after the mirror, before matting.
+    apply_dell_color(&mut frame, &preset, color_values);
+    // Matte at the size the person is shown. With zoom > 1 (or an output smaller than
+    // the camera) the compositor shrinks the result anyway, so shrink the frame first:
+    // the same output pixels for much less work (GTX 1050 Ti, dsr 0.375: 1280x720
+    // 49 ms, 854x480 24 ms), and no resampling blur on the matte afterwards.
+    // downsample_ratio is scaled up by the same factor so the coarse pass keeps the
+    // resolution the Quality setting asks for.
+    let base_dsr = want_dsr.unwrap_or_else(|| default_dsr(g.width, g.height));
+    let (_, _, rw, rh) = fit_rect(g.width, g.height, g.scale_ref, g.out_w, g.out_h, true, zoom.clamp(ZOOM_MIN, ZOOM_MAX));
+    let (tw, th) = (rw.max(16) as usize, rh.max(16) as usize);
+    let (frame, dsr) = if !bg_off && tw < frame.w && th < frame.h {
+        let small = imgproc::resize_bgr(&frame, tw, th, Interp::Area);
+        (small, (base_dsr * g.width as f32 / tw as f32).min(1.0))
+    } else {
+        (frame, base_dsr)
+    };
+    Prepared { seq, frame, dsr, multi, bg_off, zoom, threshold, cost: started.elapsed() }
+}
+
+/// Sets the flag when dropped, also when the inference panics (so the helper thread,
+/// which the scope waits for, always finishes).
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Runs on a helper thread while the model works on the current frame: prepares the
+/// camera frame that will be matted next, so the GPU doesn't wait for the CPU.
+///
+/// To keep the latency, it prepares the newest frame, not the first one to arrive; and
+/// to save CPU, it skips a frame when another one will still arrive before the model
+/// is done (`busy_until`, from the measured inference time). A skipped frame is picked
+/// up anyway if the model finishes early. `done` = the model has finished.
+#[allow(clippy::too_many_arguments)]
+fn prepare_next(
+    inner: &Inner,
+    reader: &FrameReader,
+    mut last_seq: u64,
+    g: &FrameGeom,
+    done: &AtomicBool,
+    busy_until: Instant,
+    frame_interval: Duration,
+    prep_cost: Duration,
+) -> Option<Prepared> {
+    let mut best: Option<Prepared> = None;
+    let mut done_at: Option<Instant> = None;
+    loop {
+        if inner.stop.load(Ordering::SeqCst) || inner.restart.load(Ordering::SeqCst) || !reader.running() {
+            return best;
+        }
+        let finished = done.load(Ordering::SeqCst);
+        let (seq, frame) = reader.read();
+        if let Some(raw) = frame {
+            // Skip this frame only if a newer one will still arrive (and be ready)
+            // before the model is done.
+            let another_will_come = Instant::now() + frame_interval + prep_cost < busy_until;
+            let worth_it = finished || best.is_some() || !another_will_come;
+            if seq != last_seq && worth_it {
+                last_seq = seq;
+                best = Some(prepare(inner, raw, seq, g));
+                continue; // a newer frame may have come meanwhile
+            }
+        }
+        if finished {
+            if best.is_some() {
+                return best;
+            }
+            // The model was faster than the camera: wait here for the next frame.
+            if done_at.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(500) {
+                return None;
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn run_session(inner: &Arc<Inner>, keep: &mut Option<VirtualCam>) -> Result<()> {
     let cfg = inner.cfg.locked().clone();
     let on_demand = cfg.standby_enabled();
@@ -658,6 +789,15 @@ fn run_session(inner: &Arc<Inner>, keep: &mut Option<VirtualCam>) -> Result<()> 
     let mut ones: Vec<f32> = Vec::new();
     let mut last_watched = Instant::now();
     let mut last_fps_log = Instant::now();
+    let reader = grabber.reader();
+    let geom = FrameGeom { crop_px, width, height, scale_ref, out_w, out_h };
+    let cam_fps = if grabber.reported_fps() > 0.0 { grabber.reported_fps().clamp(5.0, 120.0) } else { 30.0 };
+    let frame_interval = Duration::from_secs_f64(1.0 / cam_fps);
+    // Measured as it runs (exponential averages), to time the helper thread.
+    let mut infer_time = Duration::from_millis(30);
+    let mut prep_time = Duration::from_millis(5);
+    // The next frame, prepared while the model worked on the current one.
+    let mut ahead: Option<Prepared> = None;
     let result = (|| -> Result<()> {
         while !inner.stop.load(Ordering::SeqCst) && !inner.restart.load(Ordering::SeqCst) {
             if let Some(e) = pipeline.error() {
@@ -671,19 +811,24 @@ fn run_session(inner: &Arc<Inner>, keep: &mut Option<VirtualCam>) -> Result<()> 
                     break;
                 }
             }
-            let (seq, frame) = grabber.read();
-            let raw = match frame {
-                Some(f) if seq != last_seq => f,
-                _ => {
-                    if !grabber.running() {
-                        bail!("camera stopped delivering frames");
+            let cur = match ahead.take() {
+                Some(p) => p,
+                None => {
+                    let (seq, frame) = reader.read();
+                    match frame {
+                        Some(raw) if seq != last_seq => prepare(inner, raw, seq, &geom),
+                        _ => {
+                            if !reader.running() {
+                                bail!("camera stopped delivering frames");
+                            }
+                            thread::sleep(Duration::from_millis(2)); // no new frame yet
+                            continue;
+                        }
                     }
-                    thread::sleep(Duration::from_millis(2)); // no new frame yet
-                    continue;
                 }
             };
-            last_seq = seq;
-            *inner.raw.locked() = Some(raw.clone()); // full frame, for the crop tab
+            last_seq = cur.seq;
+            prep_time = (prep_time * 3 + cur.cost) / 4;
 
             if inner.bg_dirty.swap(false, Ordering::SeqCst) {
                 let cfg_now = inner.cfg.locked().clone();
@@ -691,73 +836,56 @@ fn run_session(inner: &Arc<Inner>, keep: &mut Option<VirtualCam>) -> Result<()> 
                 pending_compositor = Some(c);
                 inner.status.locked().bg_warning = warning;
             }
-            let (mirror, want_dsr, multi, bg_off, preset, color_values, zoom, threshold) = {
-                let c = inner.cfg.locked();
-                (
-                    c.mirror,
-                    c.downsample,
-                    c.multi_person,
-                    c.mode == BgMode::Off,
-                    c.color_preset.clone(),
-                    c.color_values,
-                    c.zoom,
-                    c.threshold,
-                )
-            };
 
-            // the rest of the camera frame is dropped
-            let mut frame: Bgr = match (crop_px, mirror) {
-                (Some((x0, y0, x1, y1)), false) => imgproc::crop(&raw, x0, y0, x1, y1),
-                (Some((x0, y0, x1, y1)), true) => imgproc::flip_horizontal(&imgproc::crop(&raw, x0, y0, x1, y1)),
-                // mirror straight from the camera frame (one full-frame copy less)
-                (None, true) => imgproc::flip_horizontal(&raw),
-                (None, false) => (*raw).clone(),
-            };
-            // Dell-style colour management: after the mirror, before matting.
-            apply_dell_color(&mut frame, &preset, color_values);
-            // Matte at the size the person is shown. With zoom > 1 (or an output smaller
-            // than the camera) the compositor shrinks the result anyway, so shrink the
-            // frame first: the same output pixels for much less work (GTX 1050 Ti, dsr
-            // 0.375: 1280x720 49 ms, 854x480 24 ms), and no resampling blur on the
-            // matte afterwards. downsample_ratio is scaled up by the same factor so the
-            // coarse pass keeps the resolution the Quality setting asks for.
-            let base_dsr = want_dsr.unwrap_or_else(|| default_dsr(width, height));
-            let (_, _, rw, rh) = fit_rect(width, height, scale_ref, out_w, out_h, true, zoom.clamp(ZOOM_MIN, ZOOM_MAX));
-            let (tw, th) = (rw.max(16) as usize, rh.max(16) as usize);
-            let (frame, dsr) = if !bg_off && tw < frame.w && th < frame.h {
-                let small = imgproc::resize_bgr(&frame, tw, th, Interp::Area);
-                (small, (base_dsr * width as f32 / tw as f32).min(1.0))
-            } else {
-                (frame, base_dsr)
-            };
-            engine.set_downsample(dsr); // RVM quality dial (live)
-
-            let (alpha, fg) = if bg_off {
-                // Virtual background OFF: no matting at all - the raw frame goes to the
-                // compositor with a fully opaque matte, so it shows exactly as captured
-                // (black everywhere else).
-                if ones.len() != frame.w * frame.h {
-                    ones = vec![1.0f32; frame.w * frame.h];
-                }
-                (ones.clone(), None)
-            } else {
-                engine.process(&frame)?
-            };
-            // RVM's foreground goes on top; the camera frame itself is kept for the blur
-            // mode's background (moved, not copied).
-            let (source, blur_source) = match fg {
-                Some(fg) => (fg, Some(frame)),
-                None => (frame, None),
-            };
-            pipeline.submit(Job {
-                compositor: pending_compositor.take(),
-                source,
-                blur_source,
-                alpha,
-                zoom,
-                threshold,
-                single: !multi && !bg_off,
-            })?;
+            // The model works on `cur` here while a helper thread prepares the next
+            // camera frame (crop, mirror, colour, resize), so the GPU never waits for
+            // that CPU work. Same frames, same order, same output.
+            let started = Instant::now();
+            let done = AtomicBool::new(false);
+            let busy_until = started + infer_time;
+            let cur_seq = cur.seq;
+            let (outcome, next) = thread::scope(|scope| {
+                let helper = scope.spawn(|| {
+                    prepare_next(inner, &reader, cur_seq, &geom, &done, busy_until, frame_interval, prep_time)
+                });
+                let outcome = {
+                    let _finished = SetOnDrop(&done);
+                    (|| -> Result<()> {
+                        let Prepared { frame, dsr, multi, bg_off, zoom, threshold, .. } = cur;
+                        engine.set_downsample(dsr); // RVM quality dial (live)
+                        let (alpha, fg) = if bg_off {
+                            // Virtual background OFF: no matting at all - the raw frame goes
+                            // to the compositor with a fully opaque matte, so it shows
+                            // exactly as captured (black everywhere else).
+                            if ones.len() != frame.w * frame.h {
+                                ones = vec![1.0f32; frame.w * frame.h];
+                            }
+                            (ones.clone(), None)
+                        } else {
+                            engine.process(&frame)?
+                        };
+                        // RVM's foreground goes on top; the camera frame itself is kept for
+                        // the blur mode's background (moved, not copied).
+                        let (source, blur_source) = match fg {
+                            Some(fg) => (fg, Some(frame)),
+                            None => (frame, None),
+                        };
+                        pipeline.submit(Job {
+                            compositor: pending_compositor.take(),
+                            source,
+                            blur_source,
+                            alpha,
+                            zoom,
+                            threshold,
+                            single: !multi && !bg_off,
+                        })
+                    })()
+                };
+                (outcome, helper.join().ok().flatten())
+            });
+            infer_time = (infer_time * 3 + started.elapsed()) / 4;
+            ahead = next;
+            outcome?;
             frames += 1;
             if frames % 15 == 0 {
                 let fps = frames as f64 / t0.elapsed().as_secs_f64().max(1e-6);

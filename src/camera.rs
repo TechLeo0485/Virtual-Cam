@@ -426,6 +426,33 @@ impl FrameGrabber {
         self.shared.stop.store(true, Ordering::SeqCst);
         let _ = self.done.recv_timeout(Duration::from_secs(1));
     }
+
+    /// A handle another thread can read frames through (the grabber itself is not
+    /// `Sync`). It does not keep the camera open.
+    pub fn reader(&self) -> FrameReader {
+        FrameReader { shared: self.shared.clone() }
+    }
+}
+
+/// Read-only, thread-safe view of a [`FrameGrabber`]'s latest frame.
+#[derive(Clone)]
+pub struct FrameReader {
+    shared: Arc<GrabShared>,
+}
+
+impl FrameReader {
+    /// Same as [`FrameGrabber::read`].
+    pub fn read(&self) -> (u64, Option<Arc<Bgr>>) {
+        match self.shared.frame.lock() {
+            Ok(g) => (g.0, g.1.clone()),
+            Err(_) => (0, None),
+        }
+    }
+
+    /// Same as [`FrameGrabber::running`].
+    pub fn running(&self) -> bool {
+        self.shared.running.load(Ordering::SeqCst)
+    }
 }
 
 impl Drop for FrameGrabber {

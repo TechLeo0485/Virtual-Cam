@@ -220,6 +220,10 @@ What vcam does now when something goes wrong:
   through the CPU after every frame (about 3 MB each way at 720p). Only the camera frame
   goes up and the matte + foreground come back. If it fails on the first frame, vcam
   logs it and uses the plain path. The log says "Model state is kept on the GPU".
+- **Preparing overlaps inference.** While the model works on one frame, a helper thread
+  prepares the next camera frame (crop, mirror, colour, resize), so the GPU doesn't wait
+  for that CPU work. It takes the newest frame near the end of inference, so latency
+  stays the same, and it skips frames that a newer one would replace anyway.
 - **No preview copies while nobody looks.** The output thread copies each frame for the
   preview only while the window is reading it (not while vcam is in the tray).
 - **Rayon uses at most 4 worker threads** (`RAYON_NUM_THREADS` overrides it). The default
