@@ -13,6 +13,7 @@
 //! public repository (or one whose releases are public); a private one reads as
 //! "check failed".
 
+use crate::util::LockExt;
 use crate::vlog;
 use anyhow::{anyhow, bail, Result};
 use std::sync::mpsc::{self, Sender};
@@ -24,6 +25,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// How often a long-running vcam (e.g. in the tray) looks again.
 const RECHECK_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// After a failed check (typically right after login, before the network is up): try
+/// again sooner, then fall back to the normal schedule.
+const RETRY_AFTER_FAILURE: [Duration; 3] =
+    [Duration::from_secs(60), Duration::from_secs(5 * 60), Duration::from_secs(30 * 60)];
 
 /// "owner/name" of the GitHub repository releases come from, or `None` (no checks).
 pub fn repo() -> Option<&'static str> {
@@ -215,6 +221,7 @@ impl UpdateChecker {
         let state = Arc::new(Mutex::new(UpdateState::Checking));
         let (tx, rx) = mpsc::channel::<()>();
         let st = state.clone();
+        let mut failures: usize = 0;
         let spawned = std::thread::Builder::new().name("vcam-update".into()).spawn(move || loop {
             let busy = st.lock().map(|s| matches!(*s, UpdateState::Downloading(_) | UpdateState::Launched)).unwrap_or(false);
             if busy {
@@ -234,14 +241,23 @@ impl UpdateChecker {
                 }
                 Ok(_) => UpdateState::UpToDate,
                 Err(e) => {
-                    vlog!("[vcam] Update check failed: {}", e);
+                    if failures == 0 {
+                        vlog!("[vcam] Update check failed (will retry): {}", e);
+                    }
                     UpdateState::Failed(e.to_string())
                 }
+            };
+            let wait = if matches!(next, UpdateState::Failed(_)) {
+                failures += 1;
+                RETRY_AFTER_FAILURE.get(failures - 1).copied().unwrap_or(RECHECK_EVERY)
+            } else {
+                failures = 0;
+                RECHECK_EVERY
             };
             if let Ok(mut s) = st.lock() {
                 *s = next;
             }
-            match rx.recv_timeout(RECHECK_EVERY) {
+            match rx.recv_timeout(wait) {
                 Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break, // the app is closing
             }
@@ -249,7 +265,7 @@ impl UpdateChecker {
         let wake = match spawned {
             Ok(_) => Some(tx),
             Err(_) => {
-                *state.lock().unwrap() = UpdateState::Failed("could not start the update check".into());
+                *state.locked() = UpdateState::Failed("could not start the update check".into());
                 None
             }
         };

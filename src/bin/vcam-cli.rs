@@ -333,6 +333,7 @@ fn run(args: Args) -> anyhow::Result<i32> {
 
 fn main() {
     vcam::util::init_thread_pool();
+    vcam::stability::install_panic_hook();
     let args = Args::parse();
     match run(args) {
         Ok(code) => std::process::exit(code),

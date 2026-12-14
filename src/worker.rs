@@ -11,7 +11,7 @@ use crate::geometry::{crop_pixels, fit_rect, normalize_rotation, ZOOM_MAX, ZOOM_
 use crate::imgproc::{self, Bgr, Interp};
 use crate::models::DEFAULT_MODEL;
 use crate::pipeline::{Job, OutputPipeline, OutputShared};
-use crate::util::file_name;
+use crate::util::{file_name, panic_text, LockExt};
 use crate::virtualcam::VirtualCam;
 use crate::vlog;
 use anyhow::{anyhow, bail, Result};
@@ -262,7 +262,7 @@ impl VCamWorker {
     /// (no manual OFF/ON).
     pub fn configure<F: FnOnce(&mut Config)>(&self, f: F) {
         let restart = {
-            let mut cfg = self.inner.cfg.lock().unwrap();
+            let mut cfg = self.inner.cfg.locked();
             let old = cfg.clone();
             f(&mut *cfg);
             old.needs_restart(&*cfg)
@@ -273,12 +273,12 @@ impl VCamWorker {
     }
 
     pub fn config(&self) -> Config {
-        self.inner.cfg.lock().unwrap().clone()
+        self.inner.cfg.locked().clone()
     }
 
     pub fn set_background(&self, mode: BgMode, path: Option<PathBuf>, color: Option<(u8, u8, u8)>, blur_image: Option<bool>) {
         {
-            let mut cfg = self.inner.cfg.lock().unwrap();
+            let mut cfg = self.inner.cfg.locked();
             cfg.mode = mode;
             if let Some(p) = path {
                 cfg.bg_path = Some(p);
@@ -297,7 +297,7 @@ impl VCamWorker {
     /// Rebuilds the compositor (like `set_background`) rather than applying per-frame,
     /// since the sigma is baked into the compositor.
     pub fn set_blur_strength(&self, strength: f32) {
-        self.inner.cfg.lock().unwrap().blur_strength = strength;
+        self.inner.cfg.locked().blur_strength = strength;
         self.inner.bg_dirty.store(true, Ordering::SeqCst);
     }
 
@@ -316,12 +316,12 @@ impl VCamWorker {
     }
 
     pub fn set_quality(&self, downsample: f32) {
-        self.inner.cfg.lock().unwrap().downsample = Some(downsample);
+        self.inner.cfg.locked().downsample = Some(downsample);
     }
 
     pub fn status(&self) -> Status {
-        let mut st = self.inner.status.lock().unwrap().clone();
-        if let Some(out) = self.inner.output.lock().unwrap().as_ref() {
+        let mut st = self.inner.status.locked().clone();
+        if let Some(out) = self.inner.output.locked().as_ref() {
             if let Ok(r) = out.cam_rect.lock() {
                 st.cam_rect = *r;
             }
@@ -331,38 +331,38 @@ impl VCamWorker {
 
     /// The latest processed (output) frame, or `None` when stopped.
     pub fn latest_frame(&self) -> Option<Arc<Bgr>> {
-        let out = self.inner.output.lock().unwrap().clone()?;
+        let out = self.inner.output.locked().clone()?;
         let frame = out.latest.lock().ok()?.clone();
         frame
     }
 
     /// The newest full (uncropped, unmirrored) camera frame, or `None` when stopped.
     pub fn latest_raw_frame(&self) -> Option<Arc<Bgr>> {
-        self.inner.raw.lock().unwrap().clone()
+        self.inner.raw.locked().clone()
     }
 
     pub fn start(&self) {
         {
-            let st = self.inner.status.lock().unwrap();
+            let st = self.inner.status.locked();
             if st.running || st.state == RunState::Starting {
                 return;
             }
         }
         self.inner.stop.store(false, Ordering::SeqCst);
         {
-            let mut st = self.inner.status.lock().unwrap();
+            let mut st = self.inner.status.locked();
             st.error = None;
             st.state = RunState::Starting;
         }
         let (done_tx, done_rx) = mpsc::channel::<()>();
-        *self.done.lock().unwrap() = Some(done_rx);
+        *self.done.locked() = Some(done_rx);
         let inner = self.inner.clone();
         let spawned = thread::Builder::new().name("vcam-worker".into()).spawn(move || {
             worker_loop(&inner);
             let _ = done_tx.send(());
         });
         if let Err(e) = spawned {
-            let mut st = self.inner.status.lock().unwrap();
+            let mut st = self.inner.status.locked();
             st.error = Some(format!("could not start the worker thread: {}", e));
             st.state = RunState::Error;
         }
@@ -371,7 +371,7 @@ impl VCamWorker {
     pub fn stop(&self) {
         self.inner.preview.store(false, Ordering::SeqCst);
         self.inner.stop.store(true, Ordering::SeqCst);
-        if let Some(rx) = self.done.lock().unwrap().take() {
+        if let Some(rx) = self.done.locked().take() {
             let _ = rx.recv_timeout(Duration::from_secs(3));
         }
     }
@@ -438,50 +438,86 @@ fn build_compositor_for(cfg: &Config, cam: (usize, usize), out: (usize, usize)) 
     (Compositor::new(width, height, None, true, strength, cam), warning)
 }
 
+/// Waits before retrying after a failure: the 1st, 2nd, 3rd and later failures in a row.
+const RETRY_DELAYS: [u64; 4] = [3, 10, 30, 60];
+
+/// A session that ran this long before failing counts as a fresh failure (the retry
+/// delay starts over).
+const HEALTHY_RUN: Duration = Duration::from_secs(60);
+
+/// One pass of the outer loop: standby (on demand) and then a session.
+/// `Ok(())` = ended normally (stop, a setting changed, or no app is watching anymore).
+fn run_once(inner: &Arc<Inner>, keep: &mut Option<VirtualCam>) -> Result<()> {
+    let cfg = inner.cfg.locked().clone();
+    if cfg.standby_enabled() {
+        if !standby(inner, &cfg, keep)? {
+            return Ok(()); // stop, or a setting changed
+        }
+    } else {
+        *keep = None;
+    }
+    inner.status.locked().state = RunState::Starting;
+    run_session(inner, keep)
+}
+
 fn worker_loop(inner: &Arc<Inner>) {
     // Outer loop: a session runs until stop or until a pipeline-shape change
     // (camera/resolution/engine) requests a reconnect, then rebuilds — so the user can
     // change any option without clicking OFF/ON.
-    let mut failure: Option<String> = None;
+    //
+    // A failure (camera unplugged or busy in another app, GPU reset, a panic in the
+    // processing code) does not turn vcam off: the error is shown and the session is
+    // tried again after a short wait, so the virtual camera comes back by itself.
+    let mut failures: usize = 0;
     // On-demand mode keeps the virtual camera open between sessions: a video app holds
     // the queue while it streams, so closing and re-creating it would fail.
     let mut keep: Option<VirtualCam> = None;
     while !inner.stop.load(Ordering::SeqCst) {
         inner.restart.store(false, Ordering::SeqCst);
-        let cfg = inner.cfg.lock().unwrap().clone();
-        if cfg.standby_enabled() {
-            match standby(inner, &cfg, &mut keep) {
-                Ok(true) => {} // an app opened the camera
-                Ok(false) => continue, // stop, or a setting changed
-                Err(e) => {
-                    failure = Some(e.to_string());
-                    break;
-                }
+        let started = Instant::now();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_once(inner, &mut keep)));
+        let msg = match outcome {
+            Ok(Ok(())) => {
+                failures = 0;
+                continue;
             }
-        } else {
-            keep = None;
+            Ok(Err(e)) => e.to_string(),
+            Err(payload) => {
+                keep = None; // don't trust what a panic left half-done
+                format!("internal error: {}", panic_text(payload.as_ref()))
+            }
+        };
+        if started.elapsed() >= HEALTHY_RUN {
+            failures = 0;
         }
-        inner.status.lock().unwrap().state = RunState::Starting;
-        if let Err(e) = run_session(inner, &mut keep) {
-            failure = Some(e.to_string());
-            break;
+        let wait = RETRY_DELAYS[failures.min(RETRY_DELAYS.len() - 1)];
+        failures += 1;
+        vlog!("[vcam] ERROR: {} (retrying in {} s)", msg, wait);
+        *inner.raw.locked() = None;
+        *inner.output.locked() = None;
+        {
+            let mut st = inner.status.locked();
+            // still "on": Turn OFF stops the retries
+            st.running = true;
+            st.state = RunState::Error;
+            st.fps = 0.0;
+            st.cam_rect = None;
+            st.error = Some(format!("{} \u{2014} retrying in {} s", msg, wait));
+        }
+        let until = Instant::now() + Duration::from_secs(wait);
+        while Instant::now() < until && !inner.stop.load(Ordering::SeqCst) && !inner.restart.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(100));
         }
     }
     drop(keep); // closes the virtual camera
-    *inner.raw.lock().unwrap() = None;
-    *inner.output.lock().unwrap() = None;
-    let mut st = inner.status.lock().unwrap();
+    *inner.raw.locked() = None;
+    *inner.output.locked() = None;
+    let mut st = inner.status.locked();
     st.running = false;
     st.device = None;
     st.cam_rect = None;
-    match failure {
-        Some(msg) => {
-            vlog!("[vcam] ERROR: {}", msg);
-            st.error = Some(msg);
-            st.state = RunState::Error;
-        }
-        None => st.state = RunState::Stopped,
-    }
+    st.error = None;
+    st.state = RunState::Stopped;
 }
 
 /// On-demand mode: publish the virtual camera with a black frame (no webcam, no model)
@@ -496,12 +532,13 @@ fn standby(inner: &Arc<Inner>, cfg: &Config, keep: &mut Option<VirtualCam>) -> R
         *keep = Some(VirtualCam::open(w, h, cfg.fps as f64)?);
     }
     let cam = keep.as_mut().expect("opened above");
-    *inner.output.lock().unwrap() = None; // no preview while idle
-    *inner.raw.lock().unwrap() = None;
+    *inner.output.locked() = None; // no preview while idle
+    *inner.raw.locked() = None;
     {
-        let mut st = inner.status.lock().unwrap();
+        let mut st = inner.status.locked();
         st.state = RunState::Standby;
         st.running = true;
+        st.error = None;
         st.fps = 0.0;
         st.device = Some(cam.device().to_string());
         st.out_size = Some((w, h));
@@ -530,7 +567,7 @@ fn standby(inner: &Arc<Inner>, cfg: &Config, keep: &mut Option<VirtualCam>) -> R
 }
 
 fn run_session(inner: &Arc<Inner>, keep: &mut Option<VirtualCam>) -> Result<()> {
-    let cfg = inner.cfg.lock().unwrap().clone();
+    let cfg = inner.cfg.locked().clone();
     let on_demand = cfg.standby_enabled();
     let rot = normalize_rotation(cfg.rotation as i64)?;
     let grabber = FrameGrabber::start(cfg.camera, cfg.width, cfg.height, cfg.fps, rot)?;
@@ -596,11 +633,11 @@ fn run_session(inner: &Arc<Inner>, keep: &mut Option<VirtualCam>) -> Result<()> 
     // Compositing + cam.send run on a worker thread, overlapping the next frame's
     // inference (identical output, higher fps).
     let shared = Arc::new(OutputShared::default());
-    *inner.output.lock().unwrap() = Some(shared.clone());
+    *inner.output.locked() = Some(shared.clone());
     let mut pipeline = OutputPipeline::new(cam, shared)?;
 
     {
-        let mut st = inner.status.lock().unwrap();
+        let mut st = inner.status.locked();
         st.raw_size = Some((raw_w, raw_h));
         st.cap_size = Some((width, height));
         st.out_size = Some((out_w, out_h));
@@ -610,6 +647,7 @@ fn run_session(inner: &Arc<Inner>, keep: &mut Option<VirtualCam>) -> Result<()> 
         st.device = device;
         st.fps = 0.0;
         st.running = true;
+        st.error = None;
         st.state = RunState::Running;
     }
 
@@ -618,6 +656,7 @@ fn run_session(inner: &Arc<Inner>, keep: &mut Option<VirtualCam>) -> Result<()> 
     let mut last_seq: u64 = 0;
     let mut ones: Vec<f32> = Vec::new();
     let mut last_watched = Instant::now();
+    let mut last_fps_log = Instant::now();
     let result = (|| -> Result<()> {
         while !inner.stop.load(Ordering::SeqCst) && !inner.restart.load(Ordering::SeqCst) {
             if let Some(e) = pipeline.error() {
@@ -643,16 +682,16 @@ fn run_session(inner: &Arc<Inner>, keep: &mut Option<VirtualCam>) -> Result<()> 
                 }
             };
             last_seq = seq;
-            *inner.raw.lock().unwrap() = Some(raw.clone()); // full frame, for the crop tab
+            *inner.raw.locked() = Some(raw.clone()); // full frame, for the crop tab
 
             if inner.bg_dirty.swap(false, Ordering::SeqCst) {
-                let cfg_now = inner.cfg.lock().unwrap().clone();
+                let cfg_now = inner.cfg.locked().clone();
                 let (c, warning) = build_compositor(&cfg_now, (width, height), scale_ref, (out_w, out_h));
                 pending_compositor = Some(c);
-                inner.status.lock().unwrap().bg_warning = warning;
+                inner.status.locked().bg_warning = warning;
             }
             let (mirror, want_dsr, multi, bg_off, preset, color_values, zoom, threshold) = {
-                let c = inner.cfg.lock().unwrap();
+                let c = inner.cfg.locked();
                 (
                     c.mirror,
                     c.downsample,
@@ -714,8 +753,10 @@ fn run_session(inner: &Arc<Inner>, keep: &mut Option<VirtualCam>) -> Result<()> 
             frames += 1;
             if frames % 15 == 0 {
                 let fps = frames as f64 / t0.elapsed().as_secs_f64().max(1e-6);
-                inner.status.lock().unwrap().fps = fps as f32;
-                if frames % 120 == 0 {
+                inner.status.locked().fps = fps as f32;
+                // once a minute is enough for the log (it used to be every 8 s)
+                if last_fps_log.elapsed() >= Duration::from_secs(60) {
+                    last_fps_log = Instant::now();
                     vlog!("[vcam] ~{:.1} fps", fps);
                 }
             }
@@ -732,10 +773,10 @@ fn run_session(inner: &Arc<Inner>, keep: &mut Option<VirtualCam>) -> Result<()> 
     }
     drop(engine);
     {
-        let mut st = inner.status.lock().unwrap();
+        let mut st = inner.status.locked();
         st.running = false;
         st.device = None;
     }
-    *inner.raw.lock().unwrap() = None;
+    *inner.raw.locked() = None;
     result.map_err(|e| anyhow!("{}", e))
 }

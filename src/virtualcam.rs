@@ -182,8 +182,8 @@ impl VirtualCam {
             if let Ok(existing) = OpenFileMappingW(FILE_MAP_READ.0, BOOL(0), w!("OBSVirtualCamVideo")) {
                 let _ = CloseHandle(existing);
                 bail!(
-                    "virtual camera output could not be started (it is already in use — is OBS's \
-                     virtual camera or another vcam running?)"
+                    "the virtual camera is still in use (OBS's own virtual camera, or a video app \
+                     that was using vcam before it restarted: turn the camera off and on in that app)"
                 );
             }
             let handle = CreateFileMappingW(

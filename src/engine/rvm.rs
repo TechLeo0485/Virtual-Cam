@@ -50,11 +50,14 @@ pub fn build_session(model_path: &Path, provider: Provider, threads: usize) -> R
             // Before the CUDA context exists: wait for the GPU without spinning a CPU core.
             super::ort_env::cuda_blocking_sync();
             b = disp(b.with_memory_pattern(false))?;
-            // Exhaustive: cuDNN times every convolution algorithm on the first run of each
-            // input shape and keeps the fastest. Measured 1.5-3 ms/frame faster than
-            // Heuristic on a GTX 1050 Ti (dsr 0.25-0.5); the cost is a slower first frame
-            // after a size or Quality change.
-            let cuda = ep::CUDA::default().with_conv_algorithm_search(ep::cuda::ConvAlgorithmSearch::Exhaustive);
+            // Heuristic, not Exhaustive. Exhaustive makes cuDNN time every convolution
+            // algorithm (the slow ones too) on the first run of each input shape: at
+            // every session start and every Quality change. On a GPU that also drives
+            // the display, one of those runs can pass Windows' 2-second limit and the
+            // driver is reset (TDR, "nvlddmkm stopped responding", event 4101) — this
+            // PC logged 36 of them in a month, and they took the OpenGL window down with
+            // them. Exhaustive was 1.5-3 ms/frame faster on a GTX 1050 Ti; not worth it.
+            let cuda = ep::CUDA::default().with_conv_algorithm_search(ep::cuda::ConvAlgorithmSearch::Heuristic);
             disp(cuda.register(&mut b))?;
         }
         Provider::Dml => {

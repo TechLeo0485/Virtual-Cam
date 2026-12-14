@@ -8,7 +8,14 @@
 //! egui stops running `update` for a hidden window, so it could not process a "show"
 //! command sent while hidden. The tray's event handlers run on the main thread (the
 //! thread that created the icon and pumps the window messages).
+//!
+//! The handlers run inside the tray window's window procedure, a Windows callback that
+//! a Rust panic cannot unwind through: a panic there aborts the whole process (that was
+//! the `vcam.exe` 0xc0000409 crash of 0.9.x). So each handler catches its own panics,
+//! and "Quit" no longer destroys the tray window from inside that same callback.
 
+use crate::stability;
+use crate::vlog;
 use crate::worker::VCamWorker;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,9 +46,33 @@ pub fn is_hidden() -> bool {
     HIDDEN.load(Ordering::Relaxed)
 }
 
-/// Take the icon out of the tray now (before exiting).
+/// Take the icon out of the tray now (before exiting). Only hides it (the shell call
+/// that deletes the icon); the tray's window is left alone, so this is safe to call
+/// from inside a tray event handler.
 pub fn remove() {
-    TRAY.with(|t| t.borrow_mut().take());
+    let _ = TRAY.try_with(|t| {
+        if let Ok(tray) = t.try_borrow() {
+            if let Some(tray) = tray.as_ref() {
+                let _ = tray.set_visible(false);
+            }
+        }
+    });
+}
+
+/// Run a tray event handler without letting a panic reach the window procedure.
+fn guarded(what: &str, f: impl FnOnce()) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        vlog!("[vcam] tray {} failed: {}", what, crate::util::panic_text(payload.as_ref()));
+    }
+}
+
+/// "Quit vcam": turn the camera off, take the icon away and end the process.
+fn quit_app(worker: &VCamWorker) {
+    vlog!("[vcam] Quit from the tray menu");
+    guarded("quit", || worker.stop()); // turns the webcam and the virtual camera off
+    remove();
+    stability::mark_clean_exit();
+    stability::exit_now(0);
 }
 
 /// Hide the window to the tray.
@@ -88,16 +119,14 @@ pub fn create(worker: Arc<VCamWorker>) -> bool {
     let (open_id, quit_id) = (open.id().clone(), quit.id().clone());
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if event.id == open_id {
-            show_window();
+            guarded("open", show_window);
         } else if event.id == quit_id {
-            worker.stop(); // turns the webcam and the virtual camera off
-            TRAY.with(|t| t.borrow_mut().take());
-            std::process::exit(0);
+            quit_app(&worker);
         }
     }));
     TrayIconEvent::set_event_handler(Some(|event: TrayIconEvent| {
         if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-            show_window();
+            guarded("click", show_window);
         }
     }));
     let tray = TrayIconBuilder::new()

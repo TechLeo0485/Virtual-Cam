@@ -2,6 +2,34 @@
 
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// `mutex.locked()`: lock, and keep going if another thread panicked while holding it.
+///
+/// `lock().unwrap()` turns one panic into a cascade: every later lock of the same
+/// mutex panics too (the UI thread included), which takes the whole app down. The data
+/// behind these locks (settings, status, the latest frame) stays valid after a panic,
+/// so using it is safe.
+pub trait LockExt<T: ?Sized> {
+    fn locked(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T: ?Sized> LockExt<T> for Mutex<T> {
+    fn locked(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The text of a panic payload (`panic!("...")` / `.expect("...")`).
+pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
 
 /// Size Rayon's global pool (the per-frame image loops) before anything uses it.
 ///

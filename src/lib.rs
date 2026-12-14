@@ -28,6 +28,7 @@ pub mod models;
 pub mod pipeline;
 pub mod power;
 pub mod ui;
+pub mod stability;
 pub mod update;
 pub mod util;
 pub mod virtualcam;

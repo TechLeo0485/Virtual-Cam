@@ -3,6 +3,7 @@
 use crate::compositor::Compositor;
 use crate::engine::keep_largest;
 use crate::imgproc::Bgr;
+use crate::util::{panic_text, LockExt};
 use crate::virtualcam::VirtualCam;
 use anyhow::{anyhow, Result};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -67,48 +68,58 @@ impl OutputPipeline {
             let mut cam = cam;
             let mut compositor: Option<Compositor> = None;
             let mut sent: u64 = 0;
-            while let Ok(mut job) = rx.recv() {
-                if sh.error.lock().map(|e| e.is_some()).unwrap_or(true) {
-                    continue; // drain quietly so submit() never blocks
-                }
-                if let Some(c) = job.compositor {
-                    compositor = Some(c);
-                }
-                let comp = match compositor.as_mut() {
-                    Some(c) => c,
-                    None => {
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                while let Ok(mut job) = rx.recv() {
+                    if sh.error.lock().map(|e| e.is_some()).unwrap_or(true) {
+                        continue; // drain quietly so submit() never blocks
+                    }
+                    if let Some(c) = job.compositor {
+                        compositor = Some(c);
+                    }
+                    let comp = match compositor.as_mut() {
+                        Some(c) => c,
+                        None => {
+                            if let Ok(mut e) = sh.error.lock() {
+                                *e = Some("output pipeline started without a compositor".to_string());
+                            }
+                            continue;
+                        }
+                    };
+                    if job.alpha.len() != job.source.w * job.source.h {
                         if let Ok(mut e) = sh.error.lock() {
-                            *e = Some("output pipeline started without a compositor".to_string());
+                            *e = Some("matte size does not match the frame".to_string());
                         }
                         continue;
                     }
-                };
-                if job.alpha.len() != job.source.w * job.source.h {
-                    if let Ok(mut e) = sh.error.lock() {
-                        *e = Some("matte size does not match the frame".to_string());
+                    if job.single {
+                        keep_largest(&mut job.alpha, job.source.w, job.source.h);
                     }
-                    continue;
-                }
-                if job.single {
-                    keep_largest(&mut job.alpha, job.source.w, job.source.h);
-                }
-                let out = comp.render(&job.source, &job.alpha, job.zoom, job.threshold);
-                if let Some(cam) = cam.as_mut() {
-                    cam.send(out);
-                    if sent % 10 == 0 {
-                        sh.consumers.store(cam.consumers(), Ordering::Relaxed);
+                    let out = comp.render(&job.source, &job.alpha, job.zoom, job.threshold);
+                    if let Some(cam) = cam.as_mut() {
+                        cam.send(out);
+                        if sent % 10 == 0 {
+                            sh.consumers.store(cam.consumers(), Ordering::Relaxed);
+                        }
+                        sent += 1;
+                        cam.sleep_until_next_frame();
                     }
-                    sent += 1;
-                    cam.sleep_until_next_frame();
+                    let shared_frame = Arc::new(out.clone());
+                    let rect = comp.rect();
+                    if let Ok(mut l) = sh.latest.lock() {
+                        *l = Some(shared_frame);
+                    }
+                    if let Ok(mut r) = sh.cam_rect.lock() {
+                        *r = rect;
+                    }
                 }
-                let shared_frame = Arc::new(out.clone());
-                let rect = comp.rect();
-                if let Ok(mut l) = sh.latest.lock() {
-                    *l = Some(shared_frame);
-                }
-                if let Ok(mut r) = sh.cam_rect.lock() {
-                    *r = rect;
-                }
+            }));
+            if let Err(payload) = run {
+                // Report it as this session's failure (the worker retries), then drain
+                // until the session closes the queue so submit() never blocks.
+                let msg = format!("output thread: internal error: {}", panic_text(payload.as_ref()));
+                *sh.error.locked() = Some(msg);
+                cam = None; // closes the virtual camera; the next session reopens it
+                while rx.recv().is_ok() {}
             }
             // Hand the virtual camera back (on-demand mode keeps it open between
             // sessions); if nobody takes it, it is dropped here, which closes it.

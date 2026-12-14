@@ -32,6 +32,7 @@ which Google Meet, Zoom, Teams, Discord and OBS can select like a normal webcam.
 | `installer/vcam.iss` | Inno Setup script: the full setup and the small update package. |
 | `ci/` | Pinned ONNX Runtime / CUDA wheels, runtime revision, and the script that extracts their DLLs. |
 | `src/update.rs` | Update check and in-app update against the GitHub Releases. |
+| `src/stability.rs` | Panic logging, single instance, restart after a crash, clean exit. |
 
 ## Build
 
@@ -47,17 +48,17 @@ which Google Meet, Zoom, Teams, Discord and OBS can select like a normal webcam.
 
 ### Releases, installers and updates
 
-The version lives in `Cargo.toml` (`version = "0.9.0"`). To publish a release:
+The version lives in `Cargo.toml` (`version = "0.9.2"`). To publish a release:
 
 1. Set the new version in `Cargo.toml` and commit it.
-2. Tag and push the tag: `git tag v0.9.1` then `git push origin v0.9.1`.
+2. Tag and push the tag: `git tag v0.9.2` then `git push origin v0.9.2`.
 3. `.github/workflows/release.yml` checks that the tag matches `Cargo.toml`, builds, runs
    the tests, builds two installers with Inno Setup (`installer/vcam.iss`) and publishes
    them on the repository's Releases page:
-   - **vcam-setup-0.9.1.exe**: everything (program, both models, ONNX Runtime, the
+   - **vcam-setup-0.9.2.exe**: everything (program, both models, ONNX Runtime, the
      CUDA 12.6 / cuDNN 9.5 DLLs, the Visual C++ runtime). This is what people download
      for a first install; nothing is downloaded when vcam runs. About 1 GB.
-   - **vcam-update-0.9.1-rt1.exe**: the program files only (about 10 MB), for
+   - **vcam-update-0.9.2-rt1.exe**: the program files only (about 10 MB), for
      installations already on runtime revision 1.
 
 To try the installers before tagging: Actions tab -> **release** -> **Run workflow**. The
@@ -71,7 +72,7 @@ the "OBS Virtual Camera" driver; the setup says so when it is missing. Uninstall
 Windows Settings -> Apps.
 
 **Updating.** The control panel checks GitHub for a newer release at start and every 12
-hours; the footer shows `vcam 0.9.0 · up to date` or **Install update v0.9.1 (10 MB)**.
+hours; the footer shows `vcam 0.9.2 · up to date` or **Install update v0.9.3 (10 MB)**.
 That button downloads the right installer (the small update package when the runtime is
 unchanged, else the full setup), checks its size and SHA-256, and runs it silently: it
 closes vcam, installs, and starts vcam again. A copy not installed by the setup (no
@@ -138,6 +139,36 @@ target\release\vcam.exe --selftest      :: checks ONNX Runtime + RVM, writes vca
 - How "an app is using it" is detected: OBS's virtual-camera filter opens vcam's
   shared-memory queue only while an app streams from it, so vcam counts the handles
   open on that queue. An app that merely lists cameras doesn't count.
+
+### Stability and troubleshooting
+
+0.9.0 and 0.9.1 crashed now and then. The Windows crash reports showed two causes, both
+fixed in 0.9.2:
+
+| Crash (Event Viewer -> Application) | Cause | Fix |
+| --- | --- | --- |
+| `vcam.exe`, 0xc0000409, data 7 | A Rust panic where it cannot unwind (inside the tray icon's Windows callback, or during cleanup), which aborts the process | Tray handlers catch their own panics; "Quit" no longer destroys the tray window from inside its own callback; locks survive a panic in another thread; exiting skips the DLL teardown |
+| `nvoglv64.dll`, 0xc0000409 | The NVIDIA OpenGL driver ends the process after a GPU reset (TDR, System log event 4101 "nvlddmkm stopped responding") or after sleep/wake | The window draws with Direct3D 12; CUDA no longer runs cuDNN's exhaustive algorithm search, whose slow test runs could cause the GPU resets |
+
+What vcam does now when something goes wrong:
+
+- **Every panic is logged** to `%LOCALAPPDATA%\vcam\vcam.log` (thread, file and line,
+  message). Log lines carry the date and time. Past 2 MB the log moves to `vcam.log.1`.
+  The **Log** button in the footer opens the folder.
+- **The camera retries by itself.** A failed session (camera unplugged or busy in
+  another app, GPU reset, an internal error) shows the error and tries again after 3, 10,
+  30, then every 60 seconds, instead of turning vcam off. **Turn OFF** stops the retries.
+- **vcam restarts itself after a crash.** It registers with Windows Error Reporting
+  (`RegisterApplicationRestart`): after a crash or a hang, once it had run for a minute,
+  Windows starts `vcam.exe --tray --restarted`. If the window fails with a Rust panic,
+  vcam starts a fresh copy in the tray itself. The footer then says it restarted.
+- **One copy at a time.** Starting vcam while it runs shows the running window instead
+  (two copies would fight over the webcam and the virtual camera).
+- **After a crash during a meeting**, the meeting app may keep the old virtual-camera
+  queue open; vcam keeps retrying and connects as soon as it is released. Turning the
+  camera off and on in the meeting app releases it at once.
+- `VCAM_RENDERER=opengl` forces the old OpenGL drawing (it is also used automatically
+  when Direct3D 12 is not available).
 
 `vcam-cli --help` lists all flags. They follow the Python CLI without the MediaPipe ones
 (`--engine`, `--feather`, `--edge-radius`, `--erode`, `--temporal`, `--mask-scale`).

@@ -24,7 +24,7 @@ use crate::virtualcam;
 use crate::worker::{BgMode, RunState, Status, VCamWorker, VcamMode};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -62,6 +62,8 @@ pub struct VcamApp {
     updates: UpdateChecker,
     /// `runtime-rev.txt` of this installation (None = not installed by the setup).
     runtime_rev: Option<String>,
+    /// The last run ended unexpectedly (footer notice until dismissed).
+    crash_notice: bool,
     // options
     cam_idx: usize,
     bg_enabled: bool,
@@ -157,6 +159,7 @@ impl VcamApp {
             frames_drawn: 0,
             updates: UpdateChecker::start(),
             runtime_rev: update::installed_runtime_rev(),
+            crash_notice: crate::stability::previous_run_crashed(),
             cam_idx: 0,
             bg_enabled: settings.bg_enabled,
             blur_image: false,
@@ -557,7 +560,7 @@ impl VcamApp {
             RunState::Running if st.running => ("Running", w::Tone::Ok),
             RunState::Standby => ("Standby \u{2014} the webcam starts when an app uses the camera", w::Tone::Ok),
             RunState::Starting | RunState::Running => ("Starting\u{2026}", w::Tone::Warn),
-            RunState::Error => ("Error (see below the preview)", w::Tone::Error),
+            RunState::Error => ("Problem \u{2014} retrying by itself (details below the preview)", w::Tone::Error),
             RunState::Stopped => ("Stopped", w::Tone::Muted),
         };
         let cameras = self.cameras.clone();
@@ -1359,15 +1362,31 @@ impl eframe::App for VcamApp {
         let update_state = self.updates.state();
         if update_state == UpdateState::Launched {
             // The installer is running; it replaces the files and starts vcam again.
+            crate::vlog!("[vcam] Closing for the update");
             self.worker.stop();
             tray::remove();
-            std::process::exit(0);
+            crate::stability::mark_clean_exit();
+            crate::stability::exit_now(0);
         }
         let mut check_clicked = false;
         let mut open_url: Option<String> = None;
         let mut install: Option<update::Release> = None;
+        let mut open_log = false;
+        let mut dismiss_notice = false;
+        let crash_notice = self.crash_notice;
         egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
             ui.add_space(3.0);
+            if crash_notice {
+                ui.horizontal(|ui| {
+                    w::status(
+                        ui,
+                        w::Tone::Warn,
+                        "vcam restarted after an unexpected stop.",
+                    );
+                    open_log |= ui.small_button("Open log").on_hover_text("The details are in vcam.log").clicked();
+                    dismiss_notice = ui.small_button("Dismiss").clicked();
+                });
+            }
             ui.horizontal(|ui| {
                 w::hint(ui, &format!("vcam {}", update::VERSION));
                 match &update_state {
@@ -1405,6 +1424,10 @@ impl eframe::App for VcamApp {
                     }
                     UpdateState::Launched => {}
                 }
+                open_log |= ui
+                    .small_button("Log")
+                    .on_hover_text("Open the folder with vcam.log (attach it to a bug report)")
+                    .clicked();
             });
             ui.horizontal(|ui| {
                 w::hint(ui, "In Google Meet: Settings \u{25b8} Video \u{25b8} Camera \u{25b8} \"OBS Virtual Camera\"");
@@ -1421,6 +1444,13 @@ impl eframe::App for VcamApp {
         });
         if check_clicked {
             self.updates.check_now();
+        }
+        if open_log {
+            let dir = crate::util::app_data_dir();
+            update::open_in_browser(&dir.to_string_lossy());
+        }
+        if dismiss_notice {
+            self.crash_notice = false;
         }
         if let Some(url) = open_url {
             update::open_in_browser(&url);
@@ -1451,9 +1481,35 @@ impl eframe::App for VcamApp {
     }
 }
 
+/// Set once the app (worker, tray icon) exists: after that, a renderer failure must
+/// not start a second copy of it.
+static APP_CREATED: AtomicBool = AtomicBool::new(false);
+
 /// Run the control panel (blocks until the window is closed, or "Quit vcam" in the
 /// tray). `start_hidden` (`--tray`) starts in the tray.
+///
+/// The window draws with Direct3D 12 (wgpu). 0.9.x drew with OpenGL, and the NVIDIA
+/// OpenGL driver ends the process when the GPU resets (TDR) or after some sleep/wake
+/// cycles (`nvoglv64.dll` crashes). OpenGL is still the fallback when Direct3D 12 is
+/// not available; `VCAM_RENDERER=opengl` forces it.
 pub fn run(start_hidden: bool) -> anyhow::Result<()> {
+    // Starting vcam again while it runs shows this window (see stability.rs).
+    crate::stability::listen_for_show(tray::show_window);
+    let forced_gl = std::env::var("VCAM_RENDERER")
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "opengl" | "gl" | "glow"))
+        .unwrap_or(false);
+    if !forced_gl {
+        match run_with(start_hidden, eframe::Renderer::Wgpu) {
+            Err(e) if !APP_CREATED.load(Ordering::SeqCst) => {
+                crate::vlog!("[vcam] Direct3D 12 is not available ({}); drawing with OpenGL", e);
+            }
+            other => return other,
+        }
+    }
+    run_with(start_hidden, eframe::Renderer::Glow)
+}
+
+fn run_with(start_hidden: bool, renderer: eframe::Renderer) -> anyhow::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(tray::WINDOW_TITLE)
         .with_inner_size([940.0, 800.0])
@@ -1461,11 +1517,19 @@ pub fn run(start_hidden: bool) -> anyhow::Result<()> {
     if let Some(icon) = load_icon() {
         viewport = viewport.with_icon(icon);
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    let mut options = eframe::NativeOptions { viewport, renderer, ..Default::default() };
+    if renderer == eframe::Renderer::Wgpu {
+        // Direct3D 12 only: wgpu would otherwise pick Vulkan on NVIDIA, which lives in
+        // the same driver DLL as its OpenGL.
+        let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
+        setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+        options.wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::CreateNew(setup);
+    }
     eframe::run_native(
         tray::WINDOW_TITLE,
         options,
         Box::new(move |cc| {
+            APP_CREATED.store(true, Ordering::SeqCst);
             theme::install(&cc.egui_ctx);
             let mut app = VcamApp::new(cc);
             theme::apply(&cc.egui_ctx, app.theme);
