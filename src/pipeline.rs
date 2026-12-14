@@ -6,7 +6,7 @@ use crate::imgproc::Bgr;
 use crate::util::{panic_text, LockExt};
 use crate::virtualcam::VirtualCam;
 use anyhow::{anyhow, Result};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -27,6 +27,9 @@ pub struct Job {
     /// Keep only the largest person. Done here rather than on the inference thread,
     /// so its 3-4 ms per frame overlap the next inference instead of adding to it.
     pub single: bool,
+    /// The camera frame that was matted (same size as `source`), for the blur mode:
+    /// blurring the real room looks better than blurring RVM's foreground estimate.
+    pub blur_source: Option<Bgr>,
 }
 
 /// What the output thread publishes for the UI.
@@ -40,6 +43,10 @@ pub struct OutputShared {
     /// Video apps reading the virtual camera (see `VirtualCam::consumers`), refreshed
     /// every few frames; 0 until the first check.
     pub consumers: AtomicUsize,
+    /// Bumped each time the UI reads `latest`. The output thread copies each frame for
+    /// the preview only while someone is reading it (not while vcam sits in the tray):
+    /// a 1080p copy per frame is 6 MB of memory traffic for nothing.
+    pub preview_reads: AtomicU64,
 }
 
 /// Runs compositing + virtual-cam send on a worker thread so that work overlaps the
@@ -68,6 +75,7 @@ impl OutputPipeline {
             let mut cam = cam;
             let mut compositor: Option<Compositor> = None;
             let mut sent: u64 = 0;
+            let (mut seen_reads, mut unread_frames) = (0u64, 0u32);
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 while let Ok(mut job) = rx.recv() {
                     if sh.error.lock().map(|e| e.is_some()).unwrap_or(true) {
@@ -94,6 +102,7 @@ impl OutputPipeline {
                     if job.single {
                         keep_largest(&mut job.alpha, job.source.w, job.source.h);
                     }
+                    comp.set_blur_source(job.blur_source.take());
                     let out = comp.render(&job.source, &job.alpha, job.zoom, job.threshold);
                     if let Some(cam) = cam.as_mut() {
                         cam.send(out);
@@ -103,11 +112,21 @@ impl OutputPipeline {
                         sent += 1;
                         cam.sleep_until_next_frame();
                     }
-                    let shared_frame = Arc::new(out.clone());
-                    let rect = comp.rect();
-                    if let Ok(mut l) = sh.latest.lock() {
-                        *l = Some(shared_frame);
+                    let reads = sh.preview_reads.load(Ordering::Relaxed);
+                    if reads != seen_reads {
+                        seen_reads = reads;
+                        unread_frames = 0;
+                    } else {
+                        unread_frames = unread_frames.saturating_add(1);
                     }
+                    if let Ok(mut l) = sh.latest.lock() {
+                        // Keep publishing for ~1 s after the last read, and always the
+                        // first frame (so a newly opened window has something to show).
+                        if unread_frames < 30 || l.is_none() {
+                            *l = Some(Arc::new(out.clone()));
+                        }
+                    }
+                    let rect = comp.rect();
                     if let Ok(mut r) = sh.cam_rect.lock() {
                         *r = rect;
                     }

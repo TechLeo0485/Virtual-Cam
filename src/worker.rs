@@ -332,6 +332,7 @@ impl VCamWorker {
     /// The latest processed (output) frame, or `None` when stopped.
     pub fn latest_frame(&self) -> Option<Arc<Bgr>> {
         let out = self.inner.output.locked().clone()?;
+        out.preview_reads.fetch_add(1, Ordering::Relaxed); // someone is watching
         let frame = out.latest.lock().ok()?.clone();
         frame
     }
@@ -705,13 +706,13 @@ fn run_session(inner: &Arc<Inner>, keep: &mut Option<VirtualCam>) -> Result<()> 
             };
 
             // the rest of the camera frame is dropped
-            let mut frame: Bgr = match crop_px {
-                Some((x0, y0, x1, y1)) => imgproc::crop(&raw, x0, y0, x1, y1),
-                None => (*raw).clone(),
+            let mut frame: Bgr = match (crop_px, mirror) {
+                (Some((x0, y0, x1, y1)), false) => imgproc::crop(&raw, x0, y0, x1, y1),
+                (Some((x0, y0, x1, y1)), true) => imgproc::flip_horizontal(&imgproc::crop(&raw, x0, y0, x1, y1)),
+                // mirror straight from the camera frame (one full-frame copy less)
+                (None, true) => imgproc::flip_horizontal(&raw),
+                (None, false) => (*raw).clone(),
             };
-            if mirror {
-                frame = imgproc::flip_horizontal(&frame);
-            }
             // Dell-style colour management: after the mirror, before matting.
             apply_dell_color(&mut frame, &preset, color_values);
             // Matte at the size the person is shown. With zoom > 1 (or an output smaller
@@ -742,9 +743,16 @@ fn run_session(inner: &Arc<Inner>, keep: &mut Option<VirtualCam>) -> Result<()> 
             } else {
                 engine.process(&frame)?
             };
+            // RVM's foreground goes on top; the camera frame itself is kept for the blur
+            // mode's background (moved, not copied).
+            let (source, blur_source) = match fg {
+                Some(fg) => (fg, Some(frame)),
+                None => (frame, None),
+            };
             pipeline.submit(Job {
                 compositor: pending_compositor.take(),
-                source: fg.unwrap_or(frame),
+                source,
+                blur_source,
                 alpha,
                 zoom,
                 threshold,

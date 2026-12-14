@@ -211,6 +211,17 @@ What vcam does now when something goes wrong:
   before the first session, so the thread waiting for the GPU sleeps. CUDA's default spun
   it: 27-38 ms of CPU per frame with rvm_resnet50 (about half a core at 10-30 fps), now
   under 0.5 ms, at the same frame rate.
+- **The blur mode blurs the room, not the person.** The background is made from the
+  camera image, weighted by how much each pixel is background
+  (`blur(image * (1 - alpha)) / blur(1 - alpha)`), so the person no longer leaves a soft,
+  person-coloured halo (or a blurred "ghost" when zoomed) in the blurred room.
+- **RVM's memory stays on the GPU (CUDA).** The recurrent state (r1..r4) is kept in GPU
+  memory from frame to frame with an ONNX Runtime `IoBinding`, instead of a round trip
+  through the CPU after every frame (about 3 MB each way at 720p). Only the camera frame
+  goes up and the matte + foreground come back. If it fails on the first frame, vcam
+  logs it and uses the plain path. The log says "Model state is kept on the GPU".
+- **No preview copies while nobody looks.** The output thread copies each frame for the
+  preview only while the window is reading it (not while vcam is in the tray).
 - **Rayon uses at most 4 worker threads** (`RAYON_NUM_THREADS` overrides it). The default
   of one per logical CPU spun idle workers and cost about 4 CPU cores.
 - **Camera capture uses Media Foundation**, not DirectShow. Camera index order can

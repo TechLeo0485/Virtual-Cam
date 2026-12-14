@@ -12,8 +12,9 @@ use crate::util::disp;
 use crate::vlog;
 use anyhow::{anyhow, bail, Result};
 use ort::ep::{self, ExecutionProvider};
+use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
 use ort::session::builder::GraphOptimizationLevel;
-use ort::session::Session;
+use ort::session::{IoBinding, Session};
 use ort::value::{DynValue, Tensor, TensorRef};
 use rayon::prelude::*;
 use std::path::Path;
@@ -238,8 +239,92 @@ fn select_session(
     }
 }
 
+/// CUDA only: RVM's recurrent state (r1..r4, the model's memory of earlier frames)
+/// stays in GPU memory from one frame to the next.
+///
+/// The plain `run` copies it GPU -> CPU after every frame and CPU -> GPU before the
+/// next one: about 3 MB each way at 720p (dsr 0.375), plus four small allocations and
+/// a stream sync each way. With an `IoBinding` the r*o outputs are left on the GPU and
+/// bound as the next frame's r*i inputs as they are. Only the camera frame goes up and
+/// only the matte + foreground (which the compositor needs) come back.
+struct GpuBinding {
+    binding: IoBinding,
+    /// r1o..r4o of the previous frame, on the GPU; `None` = start from zeros.
+    rec: Option<Vec<DynValue>>,
+    /// Reused input tensor. Owned, so binding it makes no extra CPU copy.
+    src: Option<Tensor<f32>>,
+    /// Frames run this way (a failure on the very first one falls back to `run`).
+    frames: u64,
+}
+
+const REC_IN: [&str; 4] = ["r1i", "r2i", "r3i", "r4i"];
+const REC_OUT: [&str; 4] = ["r1o", "r2o", "r3o", "r4o"];
+
+impl GpuBinding {
+    fn new(sess: &Session) -> Result<Self> {
+        let mut binding = disp(sess.create_binding())?;
+        let gpu = disp(MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default))?;
+        let cpu = disp(MemoryInfo::new(AllocationDevice::CPU, 0, AllocatorType::Device, MemoryType::Default))?;
+        for name in ["fgr", "pha"] {
+            disp(binding.bind_output_to_device(name, &cpu))?;
+        }
+        for name in REC_OUT {
+            disp(binding.bind_output_to_device(name, &gpu))?;
+        }
+        Ok(GpuBinding { binding, rec: None, src: None, frames: 0 })
+    }
+
+    /// Forget the recurrent state (new frame size or downsample ratio).
+    fn reset(&mut self) {
+        self.rec = None;
+    }
+}
+
+/// Camera BGR u8 (HWC) -> RVM's normalised RGB float NCHW, into `dst` (`3 * w * h`).
+fn fill_nchw(frame: &Bgr, dst: &mut [f32]) {
+    let (w, n) = (frame.w, frame.w * frame.h);
+    let (r_plane, rest) = dst.split_at_mut(n);
+    let (g_plane, b_plane) = rest.split_at_mut(n);
+    r_plane
+        .par_chunks_mut(w)
+        .zip(g_plane.par_chunks_mut(w))
+        .zip(b_plane.par_chunks_mut(w))
+        .zip(frame.data.par_chunks(w * 3))
+        .for_each(|(((r, g), b), px)| {
+            const K: f32 = 1.0 / 255.0;
+            for x in 0..r.len() {
+                b[x] = px[x * 3] as f32 * K;
+                g[x] = px[x * 3 + 1] as f32 * K;
+                r[x] = px[x * 3 + 2] as f32 * K;
+            }
+        });
+}
+
+/// Foreground RGB (3,H,W) float -> BGR uint8 HWC with a saturating scale.
+fn fgr_to_bgr(fgr: &[f32], w: usize, h: usize) -> Bgr {
+    let n = w * h;
+    let mut fg = Bgr::new(w, h);
+    let (fr, rest) = fgr.split_at(n);
+    let (fgn, fb) = rest.split_at(n);
+    fg.data
+        .par_chunks_mut(w * 3)
+        .zip(fr.par_chunks(w))
+        .zip(fgn.par_chunks(w))
+        .zip(fb.par_chunks(w))
+        .for_each(|(((px, r), g), b)| {
+            for x in 0..r.len() {
+                px[x * 3] = ((b[x] * 255.0).abs() + 0.5).min(255.0) as u8;
+                px[x * 3 + 1] = ((g[x] * 255.0).abs() + 0.5).min(255.0) as u8;
+                px[x * 3 + 2] = ((r[x] * 255.0).abs() + 0.5).min(255.0) as u8;
+            }
+        });
+    fg
+}
+
 pub struct RvmEngine {
     sess: Session,
+    /// CUDA: the recurrent state stays on the GPU (see `GpuBinding`).
+    gpu: Option<GpuBinding>,
     pub provider: Provider,
     pub bench: Bench,
     pub note: String,
@@ -269,8 +354,23 @@ impl RvmEngine {
             Some(d) if d > 0.0 => d,
             _ => default_dsr(width, height),
         };
+        let gpu = if provider == Provider::Cuda {
+            match GpuBinding::new(&sess) {
+                Ok(g) => {
+                    vlog!("[vcam] Model state is kept on the GPU between frames");
+                    Some(g)
+                }
+                Err(e) => {
+                    vlog!("[vcam] Model state stays on the CPU ({})", e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(RvmEngine {
             sess,
+            gpu,
             provider,
             bench,
             note,
@@ -285,53 +385,95 @@ impl RvmEngine {
     }
 }
 
+impl RvmEngine {
+    /// The plain path: every input from the CPU, every output back to it.
+    fn run_plain(&mut self, frame: &Bgr) -> Result<(Vec<f32>, Vec<f32>)> {
+        fill_nchw(frame, &mut self.src);
+        let out = run_once(&mut self.sess, &self.src, frame.w, frame.h, &mut self.rec, &self.dsr_value, true)?;
+        out.ok_or_else(|| anyhow!("RVM produced no output"))
+    }
+
+    /// The CUDA path: the recurrent state never leaves the GPU.
+    fn run_bound(&mut self, frame: &Bgr) -> Result<(Vec<f32>, Vec<f32>)> {
+        let (w, h) = (frame.w, frame.h);
+        let g = self.gpu.as_mut().ok_or_else(|| anyhow!("no GPU binding"))?;
+        if g.src.is_none() {
+            g.src = Some(disp(Tensor::<f32>::from_array(([1usize, 3, h, w], vec![0f32; 3 * w * h])))?);
+        }
+        let src = g.src.as_mut().ok_or_else(|| anyhow!("no input tensor"))?;
+        {
+            let (_, data) = src.extract_tensor_mut();
+            fill_nchw(frame, data);
+        }
+        // Copies the frame to the GPU now (the session wants it there).
+        disp(g.binding.bind_input("src", &*src))?;
+        match g.rec.take() {
+            // last frame's state, already on the GPU: bound as is, no copy
+            Some(rec) => {
+                for (name, v) in REC_IN.iter().zip(rec.iter()) {
+                    disp(g.binding.bind_input(*name, v))?;
+                }
+            }
+            None => {
+                let zeros = zero_state()?;
+                for (name, v) in REC_IN.iter().zip(zeros.iter()) {
+                    disp(g.binding.bind_input(*name, v))?;
+                }
+            }
+        }
+        disp(g.binding.bind_input("downsample_ratio", &self.dsr_value))?;
+        let mut outputs = disp(self.sess.run_binding(&g.binding))?;
+        let fgr = {
+            let (_, data) = disp(outputs["fgr"].try_extract_tensor::<f32>())?;
+            data.to_vec()
+        };
+        let pha = {
+            let (_, data) = disp(outputs["pha"].try_extract_tensor::<f32>())?;
+            data.to_vec()
+        };
+        if pha.len() != w * h || fgr.len() != 3 * w * h {
+            bail!("unexpected RVM output size");
+        }
+        let mut rec = Vec::with_capacity(4);
+        for name in REC_OUT {
+            rec.push(outputs.remove(name).ok_or_else(|| anyhow!("RVM output {} missing", name))?);
+        }
+        drop(outputs);
+        g.rec = Some(rec);
+        g.frames += 1;
+        Ok((fgr, pha))
+    }
+}
+
 impl Engine for RvmEngine {
     fn process(&mut self, frame: &Bgr) -> Result<(Vec<f32>, Option<Bgr>)> {
         let (w, h) = (frame.w, frame.h);
-        let n = w * h;
         if self.size != (w, h) {
             // A different frame size invalidates the recurrent state.
-            self.src = vec![0f32; 3 * n];
+            self.src = vec![0f32; 3 * w * h];
             self.rec = zero_state()?;
             self.size = (w, h);
+            if let Some(g) = self.gpu.as_mut() {
+                g.reset();
+                g.src = None;
+            }
         }
-        // Fill the reused float32 NCHW buffer directly. RVM expects normalised RGB.
-        {
-            let (r_plane, rest) = self.src.split_at_mut(n);
-            let (g_plane, b_plane) = rest.split_at_mut(n);
-            r_plane
-                .par_chunks_mut(w)
-                .zip(g_plane.par_chunks_mut(w))
-                .zip(b_plane.par_chunks_mut(w))
-                .zip(frame.data.par_chunks(w * 3))
-                .for_each(|(((r, g), b), px)| {
-                    const K: f32 = 1.0 / 255.0;
-                    for x in 0..r.len() {
-                        b[x] = px[x * 3] as f32 * K;
-                        g[x] = px[x * 3 + 1] as f32 * K;
-                        r[x] = px[x * 3 + 2] as f32 * K;
-                    }
-                });
-        }
-        let out = run_once(&mut self.sess, &self.src, w, h, &mut self.rec, &self.dsr_value, true)?;
-        let (fgr, alpha) = out.ok_or_else(|| anyhow!("RVM produced no output"))?;
-        // Foreground RGB (3,H,W) float -> BGR uint8 HWC with a saturating scale.
-        let mut fg = Bgr::new(w, h);
-        let (fr, rest) = fgr.split_at(n);
-        let (fgn, fb) = rest.split_at(n);
-        fg.data
-            .par_chunks_mut(w * 3)
-            .zip(fr.par_chunks(w))
-            .zip(fgn.par_chunks(w))
-            .zip(fb.par_chunks(w))
-            .for_each(|(((px, r), g), b)| {
-                for x in 0..r.len() {
-                    px[x * 3] = ((b[x] * 255.0).abs() + 0.5).min(255.0) as u8;
-                    px[x * 3 + 1] = ((g[x] * 255.0).abs() + 0.5).min(255.0) as u8;
-                    px[x * 3 + 2] = ((r[x] * 255.0).abs() + 0.5).min(255.0) as u8;
+        let (fgr, alpha) = if self.gpu.is_some() {
+            match self.run_bound(frame) {
+                Ok(v) => v,
+                Err(e) if self.gpu.as_ref().is_some_and(|g| g.frames == 0) => {
+                    // Never worked here: use the plain path from now on.
+                    vlog!("[vcam] Keeping the model state on the GPU failed ({}); using the plain path", e);
+                    self.gpu = None;
+                    self.rec = zero_state()?;
+                    self.run_plain(frame)?
                 }
-            });
-        Ok((alpha, Some(fg)))
+                Err(e) => return Err(e),
+            }
+        } else {
+            self.run_plain(frame)?
+        };
+        Ok((alpha, Some(fgr_to_bgr(&fgr, w, h))))
     }
 
     /// Live-tune the quality/speed dial. downsample_ratio is a per-frame model input,
@@ -347,6 +489,9 @@ impl Engine for RvmEngine {
             self.dsr = dsr;
             self.dsr_value = v;
             self.rec = rec;
+            if let Some(g) = self.gpu.as_mut() {
+                g.reset();
+            }
         }
     }
 

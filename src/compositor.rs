@@ -66,6 +66,8 @@ pub struct Compositor {
     threshold: f32,
     /// matte remap for `threshold` (None = identity)
     lut: Option<[u8; 256]>,
+    /// Blur mode: the camera image to blur for the next frame (see `set_blur_source`).
+    blur_source: Option<Bgr>,
 }
 
 impl Compositor {
@@ -101,6 +103,7 @@ impl Compositor {
             blur_sigma: 4.0 * (blur_strength as f64).max(0.1),
             threshold: 0.0,
             lut: None,
+            blur_source: None,
         };
         c.set_zoom(1.0);
         c
@@ -187,16 +190,63 @@ impl Compositor {
         (x0, y0, x1, y1)
     }
 
-    fn blurred_background(&self, frame: &Bgr) -> Bgr {
-        let mut small = resize_cover(frame, self.bw, self.bh);
-        imgproc::gaussian_blur_u8(
-            &mut small.data,
-            self.bw,
-            self.bh,
-            3,
-            imgproc::ksize_for_sigma(self.blur_sigma),
-            self.blur_sigma,
-        );
+    /// Blur mode: give the next `render` the real camera image (the frame that was
+    /// matted) to blur, instead of the matted foreground. Used for that one frame.
+    pub fn set_blur_source(&mut self, frame: Option<Bgr>) {
+        self.blur_source = frame;
+    }
+
+    /// The blurred room behind the person, without the person in it.
+    ///
+    /// A plain blur smears the person into the background: a soft, person-coloured
+    /// halo around the head and shoulders (and a blurred "ghost" when zoomed). Here the
+    /// blur is weighted by how much each pixel is background (`1 - alpha`):
+    /// `blur(image * weight) / blur(weight)`, so only background pixels are averaged.
+    /// Where no background is near (deep inside the person, hidden anyway) the plain
+    /// blur is used. All at quarter size, so it costs about two extra small blurs.
+    fn blurred_background(&self, frame: &Bgr, alpha: &[f32]) -> Bgr {
+        let (bw, bh) = (self.bw, self.bh);
+        let (fw, fh) = (frame.w, frame.h);
+        // The centred part of the frame with the canvas's aspect ratio (cover fit).
+        let scale = (bw as f64 / fw.max(1) as f64).max(bh as f64 / fh.max(1) as f64);
+        let cw = ((bw as f64 / scale).round() as usize).clamp(1, fw.max(1));
+        let ch = ((bh as f64 / scale).round() as usize).clamp(1, fh.max(1));
+        let (cx0, cy0) = ((fw - cw) / 2, (fh - ch) / 2);
+        let ksize = imgproc::ksize_for_sigma(self.blur_sigma);
+        if fw == 0 || fh == 0 || alpha.len() != fw * fh {
+            let mut small = resize_cover(frame, bw, bh);
+            imgproc::gaussian_blur_u8(&mut small.data, bw, bh, 3, ksize, self.blur_sigma);
+            return imgproc::resize_bgr(&small, self.w, self.h, Interp::Linear);
+        }
+        let mut small = Bgr::new(bw, bh);
+        imgproc::resize_u8_region(&frame.data, fw * 3, cx0, cy0, cw, ch, 3, &mut small.data, bw * 3, 0, 0, bw, bh, Interp::Area);
+        // background weight, 255 = surely background
+        let weight_full: Vec<u8> = alpha.par_iter().map(|&a| ((1.0 - a) * 255.0 + 0.5).clamp(0.0, 255.0) as u8).collect();
+        let mut weight = vec![0u8; bw * bh];
+        imgproc::resize_u8_region(&weight_full, fw, cx0, cy0, cw, ch, 1, &mut weight, bw, 0, 0, bw, bh, Interp::Area);
+        let mut pre = small.data.clone();
+        pre.par_chunks_mut(3).zip(weight.par_iter()).for_each(|(px, &w)| {
+            for v in px.iter_mut() {
+                *v = ((*v as u32 * w as u32 + 127) / 255) as u8;
+            }
+        });
+        imgproc::gaussian_blur_u8(&mut pre, bw, bh, 3, ksize, self.blur_sigma);
+        imgproc::gaussian_blur_u8(&mut weight, bw, bh, 1, ksize, self.blur_sigma);
+        imgproc::gaussian_blur_u8(&mut small.data, bw, bh, 3, ksize, self.blur_sigma);
+        // Little background nearby -> fade to the plain blur (also avoids dividing
+        // small, imprecise numbers).
+        const FULL: u32 = 48;
+        small.data.par_chunks_mut(3).zip(pre.par_chunks(3)).zip(weight.par_iter()).for_each(|((out, p), &w)| {
+            let w = w as u32;
+            if w == 0 {
+                return;
+            }
+            let t = w.min(FULL); // 0..FULL: share of the background-only value
+            for c in 0..3 {
+                let only_bg = ((p[c] as u32 * 255 + w / 2) / w).min(255);
+                out[c] = ((only_bg * t + out[c] as u32 * (FULL - t) + FULL / 2) / FULL) as u8;
+            }
+        });
         imgproc::resize_bgr(&small, self.w, self.h, Interp::Linear)
     }
 
@@ -209,8 +259,9 @@ impl Compositor {
         }
         self.set_threshold(threshold);
         let blurred;
+        let blur_source = self.blur_source.take();
         let bg: &Bgr = if self.blur_bg || self.background.is_none() {
-            blurred = self.blurred_background(frame);
+            blurred = self.blurred_background(blur_source.as_ref().unwrap_or(frame), alpha);
             &blurred
         } else {
             self.background.as_ref().unwrap()
@@ -283,6 +334,26 @@ impl Compositor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blurred_background_leaves_the_person_out() {
+        // A red person (alpha 1) in the middle of a blue room (alpha 0).
+        let (w, h) = (320, 180);
+        let mut frame = Bgr::filled(w, h, (255, 0, 0));
+        let mut alpha = vec![0f32; w * h];
+        for y in 0..h {
+            for x in 120..200 {
+                frame.data[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&[0, 0, 255]);
+                alpha[y * w + x] = 1.0;
+            }
+        }
+        let c = Compositor::new(w, h, None, true, 1.0, (w, h));
+        let bg = c.blurred_background(&frame, &alpha);
+        // 10 px left of the person: still the room's blue, no red halo.
+        let i = (90 * w + 110) * 3;
+        let px = &bg.data[i..i + 3];
+        assert!(px[2] < 40 && px[0] > 200, "person leaked into the blur: {:?}", px);
+    }
 
     #[test]
     fn opaque_matte_shows_frame_and_clear_matte_shows_background() {
